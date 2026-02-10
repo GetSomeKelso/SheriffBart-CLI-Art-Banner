@@ -6,7 +6,7 @@
 # Usage: bash deploy_sheriffbart_banner.sh
 #
 
-set -e
+set -euo pipefail
 
 # Colors for output
 RED='\033[0;31m'
@@ -17,21 +17,49 @@ NC='\033[0m' # No Color
 # Banner marker for detecting existing installation
 BANNER_MARKER="# SHERIFFBART_CLI_BANNER"
 
+# Validate SHELL environment variable to prevent spoofing
+validate_shell() {
+    local shell_name="$1"
+    case "$shell_name" in
+        bash|zsh|sh|dash|fish|ksh)
+            return 0
+            ;;
+        *)
+            echo -e "${RED}Warning: Unexpected shell '$shell_name' detected.${NC}"
+            echo -e "${YELLOW}Falling back to RC file detection.${NC}"
+            return 1
+            ;;
+    esac
+}
+
+# Cleanup trap for temp files on unexpected exit
+cleanup() {
+    rm -f "${RC_FILE:-/dev/null}.tmp."* 2>/dev/null || true
+}
+trap cleanup EXIT
+
 echo -e "${GREEN}=== SheriffBart Banner Deployment ===${NC}"
 echo ""
 
 # Detect user's login shell (not the shell running this script)
-USER_SHELL=$(basename "$SHELL")
+USER_SHELL=$(basename "${SHELL:-/bin/bash}")
 
-# Determine RC file based on login shell
-if [ "$USER_SHELL" = "zsh" ]; then
-    SHELL_TYPE="zsh"
-    RC_FILE="$HOME/.zshrc"
-elif [ "$USER_SHELL" = "bash" ]; then
-    SHELL_TYPE="bash"
-    RC_FILE="$HOME/.bashrc"
-else
-    # Check if .zshrc exists (Kali default)
+# Determine RC file based on login shell (with validation)
+if validate_shell "$USER_SHELL"; then
+    if [ "$USER_SHELL" = "zsh" ]; then
+        SHELL_TYPE="zsh"
+        RC_FILE="$HOME/.zshrc"
+    elif [ "$USER_SHELL" = "bash" ]; then
+        SHELL_TYPE="bash"
+        RC_FILE="$HOME/.bashrc"
+    else
+        # Valid but unsupported shell, fall through to detection
+        USER_SHELL=""
+    fi
+fi
+
+# Fallback: detect RC file if shell validation failed or shell unsupported
+if [ -z "${RC_FILE:-}" ]; then
     if [ -f "$HOME/.zshrc" ]; then
         SHELL_TYPE="zsh"
         RC_FILE="$HOME/.zshrc"
@@ -70,8 +98,8 @@ if [[ $REPLY =~ ^[Nn]$ ]]; then
     echo ""
 fi
 
-# Check if banner already exists
-if grep -q "$BANNER_MARKER" "$RC_FILE" 2>/dev/null; then
+# Check if banner already exists (use -F for fixed-string, -x for exact line match)
+if grep -qFx "$BANNER_MARKER" "$RC_FILE" 2>/dev/null; then
     echo -e "${YELLOW}Banner already installed!${NC}"
     read -p "Do you want to reinstall? (y/N): " -n 1 -r
     echo
@@ -80,17 +108,23 @@ if grep -q "$BANNER_MARKER" "$RC_FILE" 2>/dev/null; then
         exit 0
     fi
     
-    # Remove old banner
+    # Remove old banner using a secure temp file
     echo -e "${YELLOW}Removing old banner...${NC}"
-    # Create a temp file without the banner section
-    sed "/$BANNER_MARKER/,/# END_SHERIFFBART_BANNER/d" "$RC_FILE" > "${RC_FILE}.tmp"
-    mv "${RC_FILE}.tmp" "$RC_FILE"
+    TMPFILE=$(mktemp "${RC_FILE}.tmp.XXXXXXXXXX") || {
+        echo -e "${RED}Error: Failed to create secure temp file.${NC}"
+        exit 1
+    }
+    # Use fixed-string delimiters to prevent sed injection
+    sed '/^# SHERIFFBART_CLI_BANNER$/,/^# END_SHERIFFBART_BANNER$/d' "$RC_FILE" > "$TMPFILE"
+    chmod 600 "$TMPFILE"
+    mv "$TMPFILE" "$RC_FILE"
 fi
 
-# Backup existing RC file
+# Backup existing RC file with restricted permissions
 BACKUP_FILE="${RC_FILE}.backup.$(date +%Y%m%d_%H%M%S)"
 echo -e "${YELLOW}Creating backup:${NC} $BACKUP_FILE"
 cp "$RC_FILE" "$BACKUP_FILE"
+chmod 600 "$BACKUP_FILE"
 
 # Check for figlet dependency
 echo -e "${YELLOW}Checking dependencies...${NC}"
@@ -177,12 +211,24 @@ echo -e "${YELLOW}Backup saved to:${NC} $BACKUP_FILE"
 echo ""
 
 # Ask if user wants to reload now
+# Note: sourcing the RC file executes ALL commands in it. Only do this if you
+# trust the full contents of your RC file.
 read -p "Apply changes now? (Y/n): " -n 1 -r
 echo
 if [[ ! $REPLY =~ ^[Nn]$ ]]; then
-    echo -e "${GREEN}Reloading shell configuration...${NC}"
-    source "$RC_FILE"
-    echo -e "${GREEN}Done!${NC}"
+    # Verify the RC file is owned by the current user and not world-writable
+    if [ "$(stat -c '%U' "$RC_FILE" 2>/dev/null || stat -f '%Su' "$RC_FILE" 2>/dev/null)" != "$(whoami)" ]; then
+        echo -e "${RED}Warning: $RC_FILE is not owned by you. Refusing to source for safety.${NC}"
+        echo "Changes will apply on next shell session."
+    elif [ -w "$RC_FILE" ] && stat -c '%A' "$RC_FILE" 2>/dev/null | grep -q '...,...w.'; then
+        echo -e "${RED}Warning: $RC_FILE is world-writable. Refusing to source for safety.${NC}"
+        echo -e "${YELLOW}Fix with: chmod o-w $RC_FILE${NC}"
+        echo "Changes will apply on next shell session."
+    else
+        echo -e "${GREEN}Reloading shell configuration...${NC}"
+        source "$RC_FILE"
+        echo -e "${GREEN}Done!${NC}"
+    fi
 else
     echo "Changes will apply on next shell session."
 fi
